@@ -479,6 +479,7 @@ func (c *Client) StartWebSocket(handler EventHandler) error {
 	// deadline gives plenty of margin. Without this, ReadMessage blocks
 	// forever on a silently-dropped TCP connection (e.g., wifi disconnect).
 	const wsTimeout = 60 * time.Second
+	const wsPingInterval = 25 * time.Second
 	conn.SetReadDeadline(time.Now().Add(wsTimeout))
 	conn.SetPongHandler(func(string) error {
 		conn.SetReadDeadline(time.Now().Add(wsTimeout))
@@ -495,8 +496,10 @@ func (c *Client) StartWebSocket(handler EventHandler) error {
 	// the event owner while the socket is idle. The unbuffered channel keeps
 	// frame delivery bounded; only the dispatch goroutine calls the handler.
 	messages := make(chan []byte)
+	readDone := make(chan struct{})
 	go func() {
 		defer close(messages)
+		defer close(readDone)
 		for {
 			_, message, err := conn.ReadMessage()
 			if err != nil {
@@ -509,6 +512,24 @@ func (c *Client) StartWebSocket(handler EventHandler) error {
 			// Reset deadline on every successful read
 			conn.SetReadDeadline(time.Now().Add(wsTimeout))
 			messages <- message
+		}
+	}()
+	// Slack does not ping every connection: a quiet socket can go 60s without
+	// a frame and hit the deadline while perfectly healthy. Ping it ourselves;
+	// the pong resets the deadline, and a dead peer still times out.
+	go func() {
+		t := time.NewTicker(wsPingInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-readDone:
+				return
+			case <-t.C:
+				// WriteControl may run alongside the other writers.
+				if conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)) != nil {
+					return
+				}
+			}
 		}
 	}()
 	c.wsLive.Store(true)
